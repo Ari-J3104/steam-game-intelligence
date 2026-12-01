@@ -1,0 +1,922 @@
+---
+title: "Steam Game Intelligence"
+subtitle: "966 eligible games · Commercial performance · Player longevity · Strategy"
+format:
+  dashboard:
+    theme: darkly
+    orientation: rows
+    scrolling: true
+server: shiny
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| context: setup
+library(shiny)
+library(tidyverse)
+library(lubridate)
+library(ranger)
+library(plotly)
+library(DT)
+
+data_root <- 'data/expansion'
+required <- file.path(data_root, c('master_panel.rds','games_master.rds',
+ 'quarterly_activity.rds','eda/eda_bundle.rds',
+ 'models/model_bundle.rds','forecasts/forecast_bundle.rds',
+ 'simulator/simulator_bundle.rds'))
+if (any(!file.exists(required))) stop(paste('Missing files:', paste(required[!file.exists(required)], collapse=', ')))
+panel <- readRDS(required[1])
+games <- readRDS(required[2])
+quarters <- readRDS(required[3])
+eda <- readRDS(required[4])
+models <- readRDS(required[5])
+forecasts <- readRDS(required[6])
+simulator <- readRDS(required[7])
+backtest_path <- file.path(data_root, 'forecasts/backtest_predictions.rds')
+if (!file.exists(backtest_path)) stop(paste('Missing saved historical backtests:', backtest_path))
+backtests <- readRDS(backtest_path)
+stopifnot(all(c('appid','origin','month','model','actual_players','predicted_players','origin_players') %in% names(backtests)))
+backtests <- backtests |> transmute(appid=as.character(appid), origin=as.Date(origin), month=as.Date(month), model=as.character(model), actual_players, predicted_players, origin_players) |> filter(is.finite(origin_players), origin_players>0)
+
+fe <- forecasts$engine
+se <- simulator$engine
+stopifnot(n_distinct(games$appid) == 966L,
+          n_distinct(panel$appid) == 966L,
+          models$training_games == 966L,
+          simulator$complete_launch_games == 382L,
+          forecasts$validation_summary$forecast_observations == 378546L,
+          identical(forecasts$selected_model, 'Random Forest - Updates'))
+observed <- panel |> filter(observed, !future_or_incomplete)
+choices <- setNames(as.character(games$appid), paste0(games$steam_name,' [',games$appid,']'))
+choices <- choices[order(names(choices))]
+default_id <- if ('730' %in% choices) '730' else unname(choices[1])
+bt_choices <- choices[unname(choices) %in% unique(backtests$appid)]
+stopifnot(length(bt_choices)>0)
+bt_default <- if ('730' %in% unname(bt_choices)) '730' else unname(bt_choices[1])
+bt_origins <- sort(unique(as.character(backtests$origin)))
+bt_default_origin <- if ('2025-10-01' %in% bt_origins) '2025-10-01' else bt_origins[1]
+
+num <- function(x) ifelse(is.finite(x), scales::comma(round(x)), 'Unavailable')
+pct <- function(x) ifelse(is.finite(x), scales::percent(x, accuracy=.1), 'Unavailable')
+usd <- function(x) ifelse(is.finite(x), scales::dollar(x, accuracy=1), 'Unavailable')
+pretty_table <- function(x) {
+  compact <- nrow(x) <= 10
+  DT::datatable(x, rownames=FALSE, options=list(pageLength=10, scrollX=TRUE, dom=if(compact) 't' else 'ftp', paging=!compact), class='stripe hover compact')
+}
+plot_theme <- function() theme_minimal(base_size=12) + theme(panel.grid.minor=element_blank(), panel.grid.major=element_line(color='#30465b'), plot.title=element_text(face='bold',color='#e5edf5'), text=element_text(color='#d8e5f0'), axis.text=element_text(color='#b9cddd'), axis.title=element_text(color='#d8e5f0'), legend.position='bottom', strip.text=element_text(color='#d8e5f0', face='bold'), strip.background=element_rect(fill='#20364b',color=NA), plot.background=element_rect(fill='#172536',color=NA), panel.background=element_rect(fill='#172536',color=NA), legend.background=element_rect(fill='#172536',color=NA))
+interactive_plot <- function(p) {
+  w <- plotly::ggplotly(p, tooltip='all')
+  title <- p$labels$title
+  if (is.null(title)) title <- ''
+  annotations <- w$x$layout$annotations
+  if (length(annotations)) {
+    annotations <- lapply(annotations, function(a) {
+      a$font <- modifyList(if(is.null(a$font)) list() else a$font, list(color='#d8e5f0'))
+      a
+    })
+  }
+  w |> plotly::layout(paper_bgcolor='#172536', plot_bgcolor='#172536',
+    title=list(text=title, x=.03, xanchor='left', y=.98, yanchor='top', font=list(color='#e5edf5',size=16)),
+    annotations=annotations, font=list(color='#d8e5f0'),
+    margin=list(t=65,b=105,l=85,r=25),
+    legend=list(orientation='h',x=0,y=-.24,yanchor='top',font=list(color='#d8e5f0'))) |>
+    plotly::config(displaylogo=FALSE)
+}
+
+metrics <- function(...) {
+  values <- list(...)
+  div(class='metric-grid', lapply(names(values), function(n) div(class='metric', div(class='metric-label', n), div(class='metric-value', values[[n]]))))
+}
+clean_history <- function(id, origin=NULL) {
+  h <- panel |> filter(appid == id) |> arrange(month)
+  if (is.null(origin)) origin <- max(h$month[h$observed & !h$future_or_incomplete])
+  h |> filter(month <= origin)
+}
+
+# Longevity research: load saved tables only; do not refit any models at startup.
+lf_root <- file.path(data_root, 'longevity_factors')
+lf_read <- function(file) {
+  path <- file.path(lf_root, file)
+  if (!file.exists(path)) stop(paste('Missing longevity research file:', path))
+  header <- names(readr::read_csv(path, n_max=0, show_col_types=FALSE))
+  if ('appid' %in% header) readr::read_csv(path, show_col_types=FALSE, col_types=readr::cols(appid=readr::col_character()))
+  else readr::read_csv(path, show_col_types=FALSE)
+}
+lf_summary <- lf_read('factor_analysis_summary.csv')
+lf_stats <- lf_read('longevity_statistics_summary.csv')
+lf_clusters <- lf_read('cluster_count_diagnostics.csv')
+lf_loadings <- lf_read('factor_loadings.csv')
+lf_factors <- lf_read('factor_summary.csv')
+lf_cor <- lf_read('feature_correlations.csv')
+lf_scores <- lf_read('game_factor_scores.csv')
+lf_perf <- lf_read('factor_model_performance.csv')
+lf_boot <- lf_read('factor_paired_bootstrap.csv')
+lf_importance <- lf_read('factor_predictive_importance.csv')
+lf_split <- lf_read('factor_prediction_split.csv')
+lf_common <- lf_read('factor_recursive_comparison.csv')
+lf_predictions <- lf_read('factor_test_predictions.csv')
+lf_predictions <- lf_predictions |> mutate(forecast_origin=as.Date(forecast_origin),target_month=as.Date(target_month))
+lf_labels <- c(factor_1='Player persistence',factor_2='Growth momentum',factor_3='Volatility and revival')
+lf_colors <- c('Player persistence'='#55c7e8','Growth momentum'='#75c9a0','Volatility and revival'='#f4a261')
+lf_pretty <- function(x) tools::toTitleCase(gsub('_',' ',x,fixed=TRUE))
+lf_gain <- lf_boot |> filter(metric=='Relative MAE improvement (%)')
+stopifnot(nrow(lf_gain)==1, nrow(lf_factors)==3, nrow(lf_perf)==4,
+          all(names(lf_labels) %in% names(lf_scores)), !anyDuplicated(lf_scores$appid))
+lf_choices <- choices[unname(choices) %in% lf_scores$appid]
+lf_test_choices <- choices[unname(choices) %in% unique(lf_predictions$appid)]
+lf_default <- if('730' %in% unname(lf_choices)) '730' else unname(lf_choices[1])
+lf_test_default <- if('730' %in% unname(lf_test_choices)) '730' else unname(lf_test_choices[1])
+
+```
+
+```{=html}
+<style>
+.metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:8px 0 16px}.metric{padding:15px;border:1px solid #d7e2ee;border-radius:10px;background:#f1f6fc}.metric-label{font-size:.78rem;color:#506278;text-transform:uppercase;letter-spacing:.05em}.metric-value{font-size:1.55rem;font-weight:700;color:#143353;overflow-wrap:anywhere}.note{padding:12px 15px;background:#eef4fa;border-left:3px solid #3274aa;border-radius:4px;font-size:.9rem;margin:8px 0}.card-header{font-weight:600}.shiny-input-container{max-width:100%}.dataTables_wrapper{font-size:.86rem}
+
+body{background:#101923;color:#e5edf5}.navbar{background:#172536!important}.navbar .nav-link{font-size:.86rem;padding:.65rem .6rem}.navbar .nav-link.active{background:#28405a!important;color:#8dd6ff!important}.card,.dashboard-card{background:#172536!important;border:1px solid #30465b!important;border-radius:12px!important}.card-header{color:#e6f1fb!important;background:#1b2d40!important}.metric{background:#20364b;border-color:#34536d}.metric-label{color:#a6bed3}.metric-value{color:#e8f5ff}.note{background:#20364b;color:#c8d9e8;border-left-color:#5cb8e8}.control-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px 20px;align-items:start;margin:4px 0 8px}.control-row .shiny-input-container,.control-cell .shiny-input-container{width:100%!important;max-width:none!important;margin-bottom:8px}.control-cell{min-width:0}.control-row .checkbox{margin-top:12px}.btn-primary{background:#3179ac!important;border-color:#3179ac!important;margin:8px 0 12px}.form-control,.selectize-input,.selectize-dropdown{background:#101d2b!important;color:#e8f1fa!important;border-color:#39546b!important}.selectize-dropdown .active{background:#28405a!important;color:white!important}.dataTables_wrapper{color:#d8e5f0!important}table.dataTable tbody tr{background:#172536!important;color:#d8e5f0!important}table.dataTable.stripe tbody tr.odd{background:#203348!important}table.dataTable tbody td{border-color:#30465b!important}.dataTables_wrapper input{background:#101d2b;color:#e8f1fa;border:1px solid #39546b}.dataTables_wrapper .dataTables_paginate .paginate_button{color:#d8e5f0!important}@media(max-width:650px){.control-row{grid-template-columns:1fr}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.dashboard-card .card-header,.card-header{display:block!important;color:#e6f1fb!important;font-size:1rem}.note strong{color:#f2f8ff}.note{line-height:1.5}.metric-value{font-variant-numeric:tabular-nums}.dataTables_wrapper .dataTables_paginate .paginate_button.disabled{opacity:.65;color:#a6bed3!important}.table{color:#d8e5f0}.control-row{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}.btn-primary{font-weight:600}.insight-title{font-weight:700;color:#8dd6ff;margin-bottom:4px}.insight-text{line-height:1.5}.dashboard-card .card-body{min-width:0}@media(max-width:650px){.control-row{grid-template-columns:1fr}}
+
+/* Only the Longevity Factors page: prevent unused grid track height. */
+#longevity-factors.dashboard-page.active {
+  align-content: start !important;
+  justify-content: flex-start !important;
+  height: auto !important;
+  min-height: 0 !important;
+}
+#longevity-factors > .bslib-grid {
+  align-content: start !important;
+  grid-template-rows: none !important;
+  grid-auto-rows: max-content !important;
+  height: auto !important;
+  min-height: 0 !important;
+  flex: 0 0 auto !important;
+}
+#longevity-factors > .bslib-grid > .bslib-grid {
+  align-content: start !important;
+  grid-template-rows: none !important;
+  grid-auto-rows: max-content !important;
+  height: auto !important;
+  min-height: 0 !important;
+}
+/* Explicit widget heights keep plots visible inside content-sized rows. */
+#longevity-factors #lf_perf_plot,
+#longevity-factors #lf_importance_plot { height: 420px !important; min-height: 420px !important; }
+#longevity-factors #lf_heatmap,
+#longevity-factors #lf_loading_plot { height: 490px !important; min-height: 490px !important; }
+#longevity-factors #lf_dendrogram { height: 440px !important; min-height: 440px !important; }
+#longevity-factors #lf_game_backtest { height: 400px !important; min-height: 400px !important; }
+</style>
+```
+
+# Market overview
+
+## Row {.flow}
+
+```{r}
+metrics(`Eligible games`=num(n_distinct(games$appid)),`Observed player-months`=num(nrow(observed)),`Launch benchmarks`=num(simulator$complete_launch_games),`Forecast evaluations`=num(forecasts$validation_summary$forecast_observations))
+```
+
+## Row {height=165}
+
+### Data downloads
+
+```{r}
+tagList(
+  div(class='control-row',
+      downloadButton('download_all_titles','All 1,000 titles (CSV)'),
+      downloadButton('download_eligible','966 eligible games (CSV)'),
+      downloadButton('download_panel','Monthly analytical panel (CSV)')),
+  p('Historical cohort ranked in 2020; latest complete calendar month: October 2026. Missing values and eligibility flags are preserved.')
+)
+```
+
+## Row {height=420}
+
+### Historical activity
+
+```{r}
+plotlyOutput('market_plot', height='340px')
+```
+
+### Historical retention
+
+```{r}
+plotlyOutput('retention_plot', height='340px')
+```
+
+## Row {height=500}
+
+### Game benchmarks
+
+```{r}
+selectInput('market_genre','Genre', c('All', sort(unique(na.omit(games$primary_genre)))))
+DTOutput('market_table')
+```
+
+### Genre comparisons
+
+```{r}
+DTOutput('genre_table')
+```
+
+# Game explorer
+
+## Row {.flow}
+
+```{r}
+selectizeInput('game_id','Select a Steam game', choices, selected=default_id)
+uiOutput('game_metrics')
+```
+
+## Row {height=460}
+
+### Monthly player activity
+
+```{r}
+plotlyOutput('game_activity',height='380px')
+```
+
+### Documented updates
+
+```{r}
+plotlyOutput('game_events',height='380px')
+```
+
+## Row {height=420}
+
+### Quarterly performance
+
+```{r}
+plotlyOutput('game_quarter',height='340px')
+```
+
+### Game characteristics
+
+```{r}
+uiOutput('game_details')
+```
+
+# Updates {#update-intelligence}
+
+## Row {height=430}
+
+### Update frequency and next-month growth
+
+```{r}
+plotlyOutput('update_frequency_plot',height='350px')
+```
+
+### Event associations
+
+```{r}
+plotlyOutput('event_impact_plot',height='350px')
+```
+
+## Row {height=430}
+
+### Adjusted regression associations
+
+```{r}
+plotlyOutput('regression_plot',height='350px')
+```
+
+### Within-game comparison
+
+```{r}
+DTOutput('within_game_table')
+```
+
+::: {.note}
+Update counts are classified public announcements, not verified release logs. Associations are observational, and the regression does not establish causal effects. Missing news coverage is not evidence of zero updates.
+:::
+
+# Forecast {#existing-game-forecast}
+
+## Row {.flow}
+
+```{r}
+tagList(
+div(class="control-row",
+selectizeInput('forecast_id','Game',choices,selected=default_id),
+selectInput('forecast_method','Method',c('Linear Regression','Persistence','Damped Trend','Random Forest - Activity','Random Forest - Updates','Random Forest - Reviews'), selected=forecasts$selected_model),
+sliderInput('forecast_horizon','Months ahead',1,12,12),
+selectInput('forecast_schedule','Future maintenance assumption',c('Historical average','No future updates','Custom schedule'))
+),
+conditionalPanel("input.forecast_schedule == 'Custom schedule'",
+ div(class="control-row",div(class="control-cell",numericInput('fp','Patches/month',1,0,10,1)),div(class="control-cell",numericInput('fg','General updates/month',1,0,10,1)),div(class="control-cell",numericInput('fm','Major update every N months (0 = none)',3,0,12,1))),
+ div(class="control-row",div(class="control-cell",numericInput('fv','Version update every N months',0,0,12,1)),div(class="control-cell",numericInput('fd','DLC every N months',6,0,12,1)),div(class="control-cell",numericInput('fa','Promotion every N months',3,0,12,1)))),
+actionButton('run_forecast','Run forecast',class='btn-primary'),
+uiOutput('forecast_metrics'),
+uiOutput('forecast_insight')
+)
+```
+
+## Row {height=500}
+
+### Forecast trajectory
+
+```{r}
+plotlyOutput('forecast_plot',height='420px')
+```
+
+## Row {height=420}
+
+### Monthly forecast and empirical error ranges
+
+```{r}
+DTOutput('forecast_table')
+```
+
+::: {.note}
+Forecasts are conditional on the maintenance assumption and the latest observed complete month in the saved dataset, not live Steam activity. Empirical error ranges are descriptive backtest residual quantiles, not guaranteed prediction intervals. Custom schedules are exploratory; events affect the subsequent month's prediction.
+:::
+
+# Create a game {#create-your-own-game}
+
+## Row {.flow}
+
+```{r}
+tagList(
+div(class="control-row",div(class="control-cell",selectInput('new_genre','Genre',simulator$genre_options,selected=if ('Action' %in% simulator$genre_options) 'Action' else simulator$genre_options[1])),div(class="control-cell",checkboxInput('new_multi','Multiplayer',TRUE)),div(class="control-cell",checkboxInput('new_free','Free to play',FALSE))),
+div(class="control-row",div(class="control-cell",numericInput('new_players','Assumed initial average concurrent players',10000,1,10000000,100)),div(class="control-cell",numericInput('new_reviews','Expected first 90-day reviews',5000,0,10000000,100)),div(class="control-cell",sliderInput('new_ratio','Expected positive reviews (%)',0,100,85))),
+div(class="control-row",div(class="control-cell",dateInput('new_date','Initial full month',value=as.Date('2027-01-01'))),div(class="control-cell",sliderInput('new_n','Comparable games',3,min(50,simulator$complete_launch_games),10)),div(class="control-cell",sliderInput('new_horizon','Months after initial full month',1,12,12))),
+actionButton('run_launch','Generate launch benchmark',class='btn-primary'),
+uiOutput('launch_metrics'),
+uiOutput('launch_insight')
+)
+```
+
+## Row {height=480}
+
+### Historical comparable trajectory
+
+```{r}
+plotlyOutput('launch_plot',height='400px')
+```
+
+### Comparable games
+
+```{r}
+DTOutput('launch_matches')
+```
+
+::: {.note}
+Initial players and early reviews are assumptions. Similarity weights are heuristic; shaded ranges show the interquartile range of historical comparables, not a predictive interval. The sample is selected from historically popular games, not all Steam launches.
+:::
+
+# Strategy {#post-launch-strategy}
+
+## Row {.flow}
+
+```{r}
+tagList(
+div(class="control-row",div(class="control-cell",numericInput('s1','Month 1 average players',10000,0,10000000,100)),div(class="control-cell",numericInput('s2','Month 2 average players',8500,0,10000000,100)),div(class="control-cell",numericInput('s3','Month 3 average players',7500,1,10000000,100))),
+div(class="control-row",div(class="control-cell",dateInput('sdate','Initial month',value=as.Date('2027-01-01'))),div(class="control-cell",numericInput('sp','Patches/month',1,0,10,1)),div(class="control-cell",numericInput('sg','General updates/month',1,0,10,1))),
+div(class="control-row",div(class="control-cell",numericInput('sm','Major every N months',3,0,12,1)),div(class="control-cell",numericInput('sv','Version every N months',0,0,12,1)),div(class="control-cell",numericInput('sd','DLC every N months',6,0,12,1)),div(class="control-cell",numericInput('sa','Promotion every N months',3,0,12,1))),
+sliderInput('sh','Forecast months',1,12,12),
+actionButton('run_strategy','Compare schedules',class='btn-primary'),
+uiOutput('strategy_insight')
+)
+```
+
+## Row {height=480}
+
+### Strategy trajectories
+
+```{r}
+plotlyOutput('strategy_plot',height='400px')
+```
+
+### Scheduled events
+
+```{r}
+DTOutput('strategy_schedule')
+```
+
+## Row {height=245}
+
+### Strategy outcomes
+
+```{r}
+DTOutput('strategy_summary')
+```
+
+::: {.note}
+Zero frequency means no scheduled events. This experiment extrapolates an established-game regression to hypothetical early activity, outside its principal validated population. Do not interpret the modeled difference as the causal benefit of releasing or withholding updates.
+:::
+
+# Finances {#financial-planner}
+
+## Row {.flow}
+
+```{r}
+tagList(
+div(class="control-row",div(class="control-cell",numericInput('price','Price ($)',29.99,0,1000,.01)),div(class="control-cell",numericInput('discount','Average discount (%)',15,0,100,1)),div(class="control-cell",numericInput('organic','Organic unit sales',50000,0,100000000,1000)),div(class="control-cell",numericInput('ad','Advertising budget ($)',100000,0,100000000,5000))),
+div(class="control-row",div(class="control-cell",numericInput('cpc','Cost per click ($)',.80,.01,100,.01)),div(class="control-cell",numericInput('conv','Conversion rate (%)',4,0,100,.1)),div(class="control-cell",numericInput('refund','Refund rate (%)',5,0,100,.1)),div(class="control-cell",numericInput('fee','Platform fee (%)',30,0,100,1))),
+div(class="control-row",div(class="control-cell",numericInput('dev','Development cost ($)',500000,0,1000000000,10000)),div(class="control-cell",numericInput('ops','Monthly operating cost ($)',20000,0,100000000,1000)),div(class="control-cell",numericInput('upd','Monthly update cost ($)',10000,0,100000000,1000)),div(class="control-cell",numericInput('varcost','Variable cost per retained sale ($)',0,0,1000,.1))),
+div(class="control-row",div(class="control-cell",numericInput('extra','Additional gross revenue ($)',0,0,1000000000,1000)),div(class="control-cell",sliderInput('fin_horizon','Financial period (months)',1,12,12))),
+actionButton('run_finance','Calculate financial scenarios',class='btn-primary'),
+uiOutput('finance_metrics'),
+uiOutput('finance_note'),
+uiOutput('finance_insight')
+)
+```
+
+## Row {height=460}
+
+### Profit sensitivity to advertising
+
+```{r}
+plotlyOutput('ad_plot',height='380px')
+```
+
+### Pessimistic / base / optimistic
+
+```{r}
+plotlyOutput('finance_scenarios',height='380px')
+```
+
+## Row {height=440}
+
+### Break-even analysis
+
+```{r}
+plotlyOutput('breakeven_plot',height='360px')
+```
+
+### Acquisition and financial metrics
+
+```{r}
+DTOutput('finance_table')
+```
+
+::: {.note}
+All financial amounts are assumption-based USD estimates for the chosen period, before income taxes and financing costs. Concurrent players are never converted directly to sales. Advertising response is linear with constant CPC and conversion, so the model does not capture saturation. Free games require a separate additional-revenue assumption.
+:::
+
+# Models {#model-evaluation}
+
+## Row {.flow}
+
+### Historical backtest — predicted versus actual retention
+
+```{r}
+#| fill: false
+tagList(
+  uiOutput('model_insight'),
+  div(class='control-row',
+      selectizeInput('bt_game','Game',bt_choices,selected=bt_default),
+      selectInput('bt_model','Historical forecasting model',sort(unique(backtests$model)),selected=forecasts$selected_model),
+      selectInput('bt_origin','Forecast origin (baseline month)',bt_origins,selected=bt_default_origin)),
+  uiOutput('bt_metrics'),
+  plotlyOutput('bt_plot',height='420px'),
+  downloadButton('bt_download','Download comparison CSV'),
+  div(class='note','Saved recursive backtests use models fitted on pre-2025 target months, the observed origin baseline and historical maintenance assumptions. They do not use actual future player counts as recursive inputs. Missing actual months are not evaluated. Model selection used these backtests; this is not an independent final test. Retention measures concurrent activity relative to the forecast origin, not individual player survival.')
+)
+```
+
+## Row {height=500}
+
+### One-month model performance
+
+```{r}
+plotlyOutput('model_plot',height='420px')
+```
+
+### Multi-horizon accuracy
+
+```{r}
+plotlyOutput('horizon_plot',height='420px')
+```
+
+## Row {height=225}
+
+### Launch benchmark validation
+
+```{r}
+DTOutput('launch_validation_table')
+```
+
+### Matched benchmark validation
+
+```{r}
+DTOutput('matched_validation_table')
+```
+
+## Row {height=400}
+
+### Model comparison details
+
+```{r}
+DTOutput('model_table')
+```
+
+# Longevity factors {#longevity-factors scrolling="true"}
+
+## Row {.flow}
+
+### Do historical behavior factors improve 12-month forecasts?
+
+```{r}
+#| fill: false
+tagList(
+  metrics(`Statistics calculated`=lf_stats$summary_statistics,`PCA inputs`=lf_summary$features_used,
+          `General factors`=lf_summary$factors,`Test games`=num(lf_split$test_games),
+          `MAE improvement`=paste0(round(lf_gain$estimate,2),'%')),
+  div(class='note',div(class='insight-title','Main research finding'),
+      sprintf('Adding the three factors reduced log MAE by %.2f%% (paired game-block bootstrap 95%% interval: %.2f%% to %.2f%%). The factors alone were less accurate than the original predictors. This is a direct 12-month experiment, separate from the recursive 1–12 month forecasts.',lf_gain$estimate,lf_gain$lower_95,lf_gain$upper_95)),
+  p('Fifteen statistics were calculated from consecutive 24-month windows. Twelve fully defined statistics were clustered using 1 − |Spearman correlation| and average linkage; PC1 within each cluster supplies a general factor. Half-life, mean revival magnitude and revival durability were retained in the dataset but excluded from this PCA because they can be unobserved or undefined.')
+)
+```
+
+## Row {.flow}
+
+### Held-out direct 12-month accuracy
+
+```{r}
+#| fill: false
+plotlyOutput('lf_perf_plot',height='420px')
+```
+
+### Predictive contribution of each factor
+
+```{r}
+#| fill: false
+plotlyOutput('lf_importance_plot',height='420px')
+```
+
+## Row {.flow}
+
+### Validation design and model comparison
+
+```{r}
+#| fill: false
+tagList(
+  div(class='note',sprintf('Training: %s observations from %s games, with targets through %s. Testing: %s observations from %s games, forecast origins %s to %s; outcomes %s to %s. All four models use the same test sample.',
+    num(lf_split$training_rows),num(lf_split$training_games),lf_split$last_training_target,
+    num(lf_split$test_rows),num(lf_split$test_games),lf_split$first_test_origin,lf_split$last_test_origin,
+    lf_split$first_test_target,lf_split$last_test_target)),
+  DTOutput('lf_perf_table'),
+  h5('Common game-origin comparison with the original recursive model'),
+  DTOutput('lf_common_table'),
+  p('Direct versus recursive forecasting changes both the prediction method and, for the augmented model, the features. Only the direct-model comparison isolates the addition of PCA factors under this design.')
+)
+```
+
+## Row {.flow}
+
+### Training-period correlations
+
+```{r}
+#| fill: false
+plotlyOutput('lf_heatmap',height='490px')
+```
+
+### Principal component loadings
+
+```{r}
+#| fill: false
+plotlyOutput('lf_loading_plot',height='490px')
+```
+
+## Row {.flow}
+
+### Three general factors and cluster diagnostics
+
+```{r}
+#| fill: false
+tagList(
+  div(class='control-row', lapply(seq_len(nrow(lf_factors)),function(i) {
+    f <- lf_factors[i,]; div(class='metric',div(class='metric-label',unname(lf_labels[f$factor])),
+      div(class='metric-value',paste0(round(f$variance_explained_pct,1),'%')),
+      p('Within-cluster variance explained by PC1'),p(paste(lf_pretty(strsplit(f$members,', ')[[1]]),collapse=', ')))
+  })),
+  DTOutput('lf_cluster_table'),
+  p('Three clusters were selected a priori for interpretability. Four clusters had a slightly higher mean silhouette score but introduced a singleton. A principal component explains variation in its inputs, not necessarily future retention.'),
+  div(class='note','High persistence means greater historical retention; high momentum means more frequent or longer positive growth; high volatility and revival means larger fluctuations and recoveries, not necessarily higher future retention. Scores are standardized combinations fitted on training-period data.')
+)
+```
+
+## Row {.flow}
+
+### Hierarchical clustering of summary statistics
+
+```{r}
+#| fill: false
+imageOutput('lf_dendrogram',height='440px')
+```
+
+## Row {.flow}
+
+### Explore a game's latest factor scores
+
+```{r}
+#| fill: false
+tagList(
+  selectizeInput('lf_game','Game with a complete latest 24-month window',lf_choices,selected=lf_default),
+  uiOutput('lf_game_metrics'),
+  DTOutput('lf_game_stats'),
+  p('Scores are relative to the historical training distribution; positive and negative values do not by themselves imply better or worse future performance.'),
+  div(class='control-row',downloadButton('lf_download_scores','Download factor scores (CSV)'),
+      downloadButton('lf_download_stats','Download 15 summary statistics (CSV)'))
+)
+```
+
+## Row {.flow}
+
+### Historical 12-month outcome comparisons
+
+```{r}
+#| fill: false
+tagList(
+  div(class='control-row',selectizeInput('lf_test_game','Held-out game',lf_test_choices,selected=lf_test_default)),
+  plotlyOutput('lf_game_backtest',height='400px'),
+  div(class='note','Each point is a separate direct 12-month forecast from the origin 12 months earlier, normalized by that origin’s activity. These are not successive months of a single forecast trajectory. The original Models page retains the recursive predicted-versus-actual backtest.'),
+  downloadButton('lf_download_predictions','Download held-out factor-model predictions (CSV)')
+)
+```
+
+## Row {.flow}
+
+### Interpretation and limitations
+
+```{r}
+#| fill: false
+tagList(
+  DTOutput('lf_importance_table'),
+  div(class='note','Permutation importance measures how much error increases when a factor is shuffled among games at the same origin. It measures predictive contribution, not direction or causation. Marginal Spearman correlations do not control for other predictors. The bootstrap interval resamples games and is conditional on these tested months; common calendar shocks and training-model uncertainty are not fully captured. The cohort is selected by 2020 popularity.'),
+  p('The augmented direct 12-month model is a research extension, not a replacement for the existing multi-horizon deployment engine. A fresh independent test and comparison against all 12 raw features would be valuable future work.')
+)
+```
+
+# Methodology
+
+## Row {.flow}
+
+### Data and mathematical framework
+
+- **Sources:** SteamCharts historical archive and supplemental monthly activity; Steam Store metadata, Steam news and Steam review statistics.
+- **Panel:** 1,000 titles selected by 2020 popularity; 966 eligible games, 81,144 calendar rows and 78,751 observed player-months. January 2020 through December 2026 calendar; October 2026 is the last complete observed month. Missing and incomplete observations remain missing.
+- **Player activity:** average concurrent players, not unique users or unit sales. Retention means relative aggregate activity, not individual customer retention.
+- **Monthly growth:** $P_t/P_{t-1}-1$. Launch retention: $P_t/P_0$ where $P_0$ is the first complete calendar month baseline.
+- **Forecast target:** $g_{t+1}=\log(1+P_{t+1})-\log(1+P_t)$. Reconstruct players as $\max(0,(1+P_t)\exp(\hat g)-1)$.
+- **Models:** persistence, trend, multiple linear regression and random forests. Validation includes temporal, whole-game and combined holdouts plus recursive rolling-origin backtests.
+- **Model selection:** Random Forest – Reviews had the lowest one-month temporal and game holdout MAE. Random Forest – Updates won the combined holdout and had the lowest average log MAE across 1, 3, 6 and 12 months (0.203, versus 0.224 for persistence). Model selection and reported backtests are not an independent final test. The separate hypothetical strategy experiment uses linear regression, not the selected established-game model.
+- **Launch benchmark:** median normalized trajectory among comparable historical games; leave-one-game-out evaluation across 382 complete launch histories. First-90-day reviews are hypothetical pre-launch inputs or retrospective post-launch information.
+- **Longevity factors:** 15 window statistics, 12 retained inputs, three training-period PCA factors, direct 12-month random-forest comparison and game-block bootstrap. The factors are a separate validated research extension, not the recursive deployment model.
+- **Financial model:** advertising sales = budget / CPC × conversion; revenue after discounts, refunds and platform fee; profit = net revenue − costs; ROI = profit / costs.
+
+### Limitations and reproducibility
+
+Of the 1,000 selected titles, 29 software titles were excluded and five had unavailable metadata. Supplemental activity was complete for 989 titles, partial for seven and unavailable for four; 12 eligible games had incomplete news pagination. Thirty eligible review windows were attempted but unavailable. Release dates may reflect version changes; historical reviews may have been edited. The cohort is selected by 2020 popularity and is not representative of all Steam releases. Current metadata can differ from historical characteristics. Update scenarios are not causal. Financial results are not observed commercial outcomes. The dashboard reads saved analytical datasets and does not refresh the APIs. A representative recent-release cohort and an independent final validation set remain outside this project.
+
+```{r}
+#| context: server
+for (spec in list(c('download_all_titles','all_1000_games_joined.csv'),
+                  c('download_eligible','games_wide.csv'),
+                  c('download_panel','master_panel.csv'))) {
+  local({
+    key <- spec[1]; filename <- spec[2]; path <- file.path(data_root, filename)
+    output[[key]] <- downloadHandler(filename=function() filename,
+      content=function(file) {
+        if (!file.exists(path)) stop(paste('Missing export:', path))
+        if (!file.copy(path, file, overwrite=TRUE)) stop('Could not copy CSV.')
+      }, contentType='text/csv')
+  })
+}
+output$market_plot <- renderPlotly({
+ interactive_plot(ggplot(eda$market_activity,aes(month,total_concurrent_players))+geom_area(fill='#64b5ef',alpha=.18)+geom_line(color='#64b5ef')+scale_y_continuous(labels=scales::comma)+labs(title='Combined activity of observed cohort games',x=NULL,y='Combined concurrent players')+plot_theme())
+})
+output$retention_plot <- renderPlotly({
+ interactive_plot(ggplot(eda$retention_trend,aes(month,median_retention))+geom_ribbon(aes(ymin=lower_retention,ymax=upper_retention),fill='#64b5ef',alpha=.18)+geom_line(color='#64b5ef')+geom_hline(yintercept=1,linetype=2,color='#a6bed3')+geom_hline(yintercept=.5,linetype=2,color='#e07878')+scale_y_continuous(labels=scales::percent)+labs(title='Median retention since January 2020',x=NULL,y='Relative to Jan 2020')+plot_theme())
+})
+output$market_table <- renderDT({
+ d <- games
+ if (input$market_genre != 'All') d <- d |> filter(primary_genre==input$market_genre)
+ pretty_table(d |> arrange(desc(latest_avg_players)) |> transmute(Game=steam_name,Genre=primary_genre,Latest=num(latest_avg_players),`Jan 2020 retention`=pct(latest_benchmark_retention),`Early reviews`=num(early_review_count)))
+})
+output$genre_table <- renderDT(pretty_table(eda$genre_benchmarks |> transmute(Genre=genre,Games=games,`Median activity`=num(median_monthly_players),Retention=pct(median_retention))))
+game_info <- reactive({req(input$game_id); games |> filter(appid==input$game_id) |> slice_head(n=1)})
+game_history <- reactive({req(input$game_id); panel |> filter(appid==input$game_id, !future_or_incomplete) |> arrange(month)})
+output$game_metrics <- renderUI({g<-game_info(); metrics(`Latest monthly activity`=num(g$latest_avg_players),`Historical peak`=num(g$highest_peak_players),`Early review ratio`=pct(g$early_positive_ratio),`Launch half-life (months)`=ifelse(is.na(g$half_life_months),'Not observed / unavailable',num(g$half_life_months)))})
+output$game_activity <- renderPlotly({interactive_plot(ggplot(game_history(),aes(month))+geom_line(aes(y=avg_players,color='Average'))+geom_line(aes(y=peak_players,color='Peak'),alpha=.6)+scale_y_continuous(labels=scales::comma)+labs(title='Monthly average and peak activity',x=NULL,y='Concurrent players',color=NULL)+plot_theme())})
+output$game_events <- renderPlotly({d<-panel |> filter(appid==input$game_id, news_month_covered) |> select(month,patch_count,major_update_count,general_update_count,version_update_count,dlc_count_month,promotion_count) |> pivot_longer(-month,names_to='Event',values_to='Count'); interactive_plot(ggplot(d,aes(month,Count,fill=Event))+geom_col()+labs(title='Documented maintenance and content',x=NULL,y='Documented events')+plot_theme())})
+output$game_quarter <- renderPlotly({d<-quarters |> filter(appid==input$game_id) |> mutate(date=make_date(year,3*quarter-2,1)); interactive_plot(ggplot(d,aes(date,quarterly_avg_players))+geom_line(color='#64b5ef')+geom_point(size=1)+scale_y_continuous(labels=scales::comma)+labs(title='Quarterly player activity',x=NULL,y='Mean monthly activity within quarter')+plot_theme())})
+output$game_details <- renderUI({g<-game_info(); tagList(h3(g$steam_name),p(paste('Genre:',g$genre)),p(paste('Recorded release:',g$release_date)),p(paste('Lifetime review count:',num(g$lifetime_reviews))),p(paste('Lifetime positive ratio:',pct(g$lifetime_positive_ratio))),p(paste('Last observed month:',g$latest_observed_month)),p(g$short_description),if(length(g$steam_url)==1L && !is.na(g$steam_url) && nzchar(g$steam_url)) tags$a(href=g$steam_url,target='_blank','Steam store page'))})
+output$update_frequency_plot <- renderPlotly({interactive_plot(ggplot(eda$update_frequency_summary,aes(update_frequency,median_growth))+geom_col(fill='#479cd4')+scale_y_continuous(labels=scales::percent)+labs(title='Update frequency and subsequent growth',x=NULL,y='Median next-month growth')+plot_theme())})
+output$event_impact_plot <- renderPlotly({interactive_plot(ggplot(eda$event_impact,aes(reorder(event_type,growth_difference),growth_difference,fill=growth_difference>0))+geom_col()+coord_flip()+scale_y_continuous(labels=scales::percent)+labs(title='Event associations with subsequent growth',x=NULL,y='Unadjusted difference')+plot_theme()+theme(legend.position='none'))})
+output$regression_plot <- renderPlotly({interactive_plot(ggplot(filter(eda$regression_results,variable!='log_players'),aes(reorder(variable,approximate_change_percent),approximate_change_percent))+geom_col(fill='#479cd4')+coord_flip()+labs(title='Adjusted update associations',x=NULL,y='Exponentiated coefficient (%)')+plot_theme())})
+output$within_game_table <- renderDT(pretty_table(eda$within_game_impact |> transmute(Game=steam_name,`Update months`=update_months,`Other months`=no_update_months,`Log growth difference`=round(update_association,4))))
+
+forecast_result <- eventReactive(input$run_forecast,{
+ req(input$forecast_id,input$forecast_method,input$forecast_horizon)
+ h <- clean_history(input$forecast_id)
+ g <- games |> filter(appid==input$forecast_id) |> slice_head(n=1)
+ validate(need(nrow(h)>0 && is.finite(tail(h$avg_players,1)),'No valid activity history.'))
+ origin <- max(h$month); n <- input$forecast_horizon
+ sch <- if(input$forecast_schedule=='Historical average') fe$historical_schedule(h,n) else if(input$forecast_schedule=='No future updates') fe$create_schedule(origin %m+% months(1),n,0,0,0,0,0,0) else fe$create_schedule(origin %m+% months(1),n,input$fp,input$fg,input$fm,input$fv,input$fd,input$fa)
+ result <- fe$recursive_forecast(h,g,forecasts$deployment_models[[input$forecast_method]],sch,n,input$forecast_method) |> fe$add_forecast_ranges(forecasts$error_ranges)
+ list(history=h,result=result,summary=fe$summarize_forecast(result,tail(h$avg_players,1)),name=g$steam_name)
+},ignoreNULL=FALSE)
+output$forecast_metrics <- renderUI({x<-forecast_result();s<-x$summary; metrics(Baseline=num(s$baseline_players),`Final forecast`=num(s$final_predicted_players),Retention=pct(s$final_retention),`Half-life (months)`=ifelse(s$half_life_within_horizon,num(s$predicted_half_life),'Not reached'))})
+output$forecast_plot <- renderPlotly({x<-forecast_result();h<-tail(x$history,25);d<-x$result;b<-x$summary$baseline_players; line<-bind_rows(tibble(month=max(h$month),predicted_players=b),select(d,month,predicted_players));interactive_plot(ggplot()+geom_line(data=h,aes(month,avg_players,color='Observed'))+geom_ribbon(data=d,aes(month,ymin=lower_players_80,ymax=upper_players_80),fill='#64b5ef',alpha=.18)+geom_line(data=line,aes(month,predicted_players,color='Forecast'),linetype=2)+geom_hline(yintercept=b,linetype=3,color='#a6bed3')+geom_hline(yintercept=b*.5,linetype=2,color='#b24444')+scale_y_continuous(labels=scales::comma)+scale_color_manual(values=c('Observed'='#55c7e8','Forecast'='#f4a261'))+labs(title=paste0(x$name, ' — future player forecast'),x=NULL,y='Average concurrent players',color=NULL)+plot_theme())})
+output$forecast_table <- renderDT({pretty_table(forecast_result()$result |> transmute(Month=month,Forecast=num(predicted_players),Retention=pct(retention),`80% lower`=num(lower_players_80),`80% upper`=num(upper_players_80),`95% lower`=num(lower_players_95),`95% upper`=num(upper_players_95)))})
+
+launch_result <- eventReactive(input$run_launch,{
+ req(input$new_genre,input$new_players,input$new_reviews,input$new_ratio,input$new_date,input$new_horizon,input$new_n)
+ se$simulate_launch_trajectory(input$new_genre,input$new_multi,input$new_free,input$new_players,input$new_reviews,input$new_ratio/100,input$new_date,input$new_horizon,input$new_n)
+},ignoreNULL=FALSE)
+output$launch_metrics <- renderUI({s<-launch_result()$summary;metrics(`Initial activity`=num(s$initial_players),`Final benchmark`=num(s$final_predicted_players),Retention=pct(s$final_retention),`Genre matches`=paste(s$exact_genre_matches,'/',s$comparable_games),`Half-life (months)`=ifelse(is.na(s$predicted_half_life),'Not reached',num(s$predicted_half_life)))})
+output$launch_plot <- renderPlotly({d<-launch_result()$trajectory; interactive_plot(ggplot(d,aes(lifecycle_month,predicted_players))+geom_ribbon(aes(ymin=lower_players,ymax=upper_players),fill='#64b5ef',alpha=.2)+geom_line(color='#64b5ef')+geom_point()+geom_hline(yintercept=d$predicted_players[1]*.5,linetype=2,color='#b24444')+scale_y_continuous(labels=scales::comma)+labs(title='Comparable-game launch trajectory',x='Months after initial full month',y='Average concurrent players')+plot_theme())})
+output$launch_matches <- renderDT({pretty_table(launch_result()$comparable_games |> transmute(Game=steam_name,Genre=primary_genre,`Genre match`=genre_match,Initial=num(launch_baseline_players),`12-month retention`=pct(retention_12),Distance=round(similarity_distance,3)))})
+
+strategy_result <- eventReactive(input$run_strategy,{
+ req(input$s1,input$s2,input$s3,input$sdate,input$sh)
+ se$simulate_postlaunch_strategy(c(input$s1,input$s2,input$s3),input$sdate,input$sh,input$sp,input$sg,input$sm,input$sv,input$sd,input$sa)
+},ignoreNULL=FALSE)
+output$strategy_plot <- renderPlotly({interactive_plot(ggplot(strategy_result()$predictions,aes(horizon,predicted_players,color=scenario))+geom_line()+geom_point()+scale_y_continuous(labels=scales::comma)+labs(title='Post-launch schedule comparison',x='Months after forecast origin',y='Average concurrent players',color=NULL)+plot_theme())})
+output$strategy_schedule <- renderDT(pretty_table(strategy_result()$schedule))
+output$strategy_summary <- renderDT({pretty_table(strategy_result()$summary |> transmute(Scenario=scenario,Final=num(final_predicted_players),Retention=pct(final_retention),Average=num(average_forecast_players),`Half-life`=ifelse(half_life_within_horizon,num(predicted_half_life),'Not reached')))})
+
+finance_inputs <- eventReactive(input$run_finance,{
+ req(input$cpc,input$fin_horizon)
+ validate(need(is.finite(input$cpc) && input$cpc > 0,'Cost per click must be greater than zero.'))
+ list(game_price=input$price,discount_rate=input$discount/100,organic_unit_sales=input$organic,advertising_budget=input$ad,cost_per_click=input$cpc,conversion_rate=input$conv/100,refund_rate=input$refund/100,platform_fee=input$fee/100,development_cost=input$dev,monthly_operating_cost=input$ops,monthly_update_cost=input$upd,horizon=input$fin_horizon,additional_gross_revenue=input$extra,variable_cost_per_unit=input$varcost)
+},ignoreNULL=FALSE)
+finance_result <- reactive(do.call(se$simulate_game_finances,finance_inputs()))
+output$finance_metrics <- renderUI({f<-finance_result();metrics(`Net revenue`=usd(f$net_revenue),`Total cost`=usd(f$total_cost),`Profit / loss`=usd(f$profit),ROI=pct(f$roi),`Break-even units`=num(f$break_even_units))})
+output$finance_note <- renderUI({f<-finance_result();div(class='note',paste('Advertising ROI:',pct(f$advertising_roi),' | Maximum break-even CPC:',ifelse(is.finite(f$maximum_profitable_cpc),scales::dollar(f$maximum_profitable_cpc,accuracy=.01),'Unavailable'),' | Additional organic sales needed:',num(max(0,f$break_even_organic_units-f$organic_unit_sales))))})
+output$ad_plot <- renderPlotly({i<-finance_inputs();d<-se$advertising_sensitivity(seq(0,max(100000,i$advertising_budget*2),length.out=31),unique(pmin(1,c(i$conversion_rate*.5,i$conversion_rate,i$conversion_rate*1.5))),i);interactive_plot(ggplot(d,aes(advertising_budget,profit,color=factor(scales::percent(conversion_rate,accuracy=.1))))+geom_line()+geom_hline(yintercept=0,linetype=2)+scale_x_continuous(labels=scales::dollar)+scale_y_continuous(labels=scales::dollar)+labs(title='Advertising sensitivity',x='Advertising budget',y='Profit',color='Conversion rate')+plot_theme())})
+output$finance_scenarios <- renderPlotly({d<-se$financial_scenario_comparison(finance_inputs());interactive_plot(ggplot(d,aes(factor(scenario,levels=c('Pessimistic','Base Case','Optimistic')),profit,fill=profit>=0))+geom_col()+scale_y_continuous(labels=scales::dollar)+labs(title='Commercial scenarios',x=NULL,y='Project profit')+plot_theme()+theme(legend.position='none'))})
+output$breakeven_plot <- renderPlotly({i<-finance_inputs();f<-finance_result();limits<-c(1000,i$organic_unit_sales*1.5,f$break_even_organic_units*1.25);upper<-max(limits[is.finite(limits)]);d<-map_dfr(seq(0,upper,length.out=50),function(s)do.call(se$simulate_game_finances,modifyList(i,list(organic_unit_sales=s))));interactive_plot(ggplot(d,aes(organic_unit_sales))+geom_line(aes(y=net_revenue,color='Net revenue'))+geom_line(aes(y=total_cost,color='Cost'))+scale_x_continuous(labels=scales::comma)+scale_y_continuous(labels=scales::dollar)+labs(title='Break-even analysis',x='Organic sales',y='USD',color=NULL)+plot_theme())})
+output$finance_table <- renderDT({f<-finance_result();pretty_table(tibble(Metric=c('Paid clicks','Advertising sales','Total sales','Retained sales','Platform fee','Advertising contribution','Advertising ROI','Organic break-even units'),Value=c(num(f$paid_clicks),num(f$advertising_unit_sales),num(f$total_unit_sales),num(f$retained_unit_sales),usd(f$platform_cost),usd(f$incremental_advertising_contribution),pct(f$advertising_roi),num(f$break_even_organic_units))))})
+# Historical predictions and actuals are loaded, not refitted.
+bt_data <- reactive({
+  req(input$bt_game,input$bt_model,input$bt_origin)
+  id <- input$bt_game; method <- input$bt_model; origin_date <- as.Date(input$bt_origin)
+  d <- backtests |> filter(appid==id,model==method,origin==origin_date) |> arrange(month)
+  validate(need(nrow(d)>0,'No saved comparison for this game/model/origin. Choose a different origin.'))
+  validate(need(!anyDuplicated(d$month),'Unexpected duplicate backtest months.'))
+  b <- d$origin_players[1]
+  validate(need(is.finite(b) && b>0 && all(d$origin_players==b),'Invalid baseline activity.'))
+  d <- d |> select(month,actual_players,predicted_players) |>
+    mutate(actual_retention=actual_players/b,predicted_retention=predicted_players/b,
+           absolute_retention_error=abs(actual_retention-predicted_retention))
+  list(data=d,baseline=b,origin=origin_date,method=method,
+       name=games$steam_name[match(id,as.character(games$appid))])
+})
+output$bt_metrics <- renderUI({
+  x <- bt_data(); d <- x$data; last <- tail(d,1)
+  metrics(`Baseline players`=num(x$baseline),
+          `Actual final retention`=pct(last$actual_retention),
+          `Predicted final retention`=pct(last$predicted_retention),
+          `Mean absolute retention error`=paste0(round(100*mean(d$absolute_retention_error),1),' pp'),
+          `Observed months compared`=nrow(d))
+})
+output$bt_plot <- renderPlotly({
+  x <- bt_data(); d <- x$data
+  # Keep gaps explicit so missing observations are not connected across months.
+  line <- bind_rows(tibble(month=x$origin,actual_retention=1,predicted_retention=1),
+                    select(d,month,actual_retention,predicted_retention))
+  line <- tibble(month=seq(x$origin,max(d$month),by='month')) |> left_join(line,by='month') |>
+    pivot_longer(c(actual_retention,predicted_retention),names_to='Series',values_to='Retention') |>
+    mutate(Series=recode(Series,actual_retention='Actual',predicted_retention='Predicted'))
+  interactive_plot(ggplot(line,aes(month,Retention,color=Series,linetype=Series,group=Series))+
+    geom_hline(yintercept=1,linetype=3,color='#a6bed3')+
+    geom_line(linewidth=.9)+geom_point(size=2)+
+    scale_color_manual(values=c(Actual='#55c7e8',Predicted='#f4a261'))+
+    scale_linetype_manual(values=c(Actual='solid',Predicted='dashed'))+
+    scale_y_continuous(labels=scales::percent)+scale_x_date(date_breaks='2 months',date_labels='%b %Y')+
+    labs(title=paste0(x$name,' — predicted vs. actual retention'),x=NULL,y='Retention relative to origin',color=NULL,linetype=NULL)+plot_theme())
+})
+output$bt_download <- downloadHandler(filename=function() paste0('backtest_',input$bt_game,'_',input$bt_origin,'.csv'),content=function(file){
+  x<-bt_data(); readr::write_csv(mutate(x$data,origin=x$origin,model=x$method,origin_players=x$baseline),file,na='')
+})
+
+output$model_plot <- renderPlotly({interactive_plot(ggplot(models$model_performance,aes(reorder(model,MAE_log),MAE_log))+geom_col(fill='#479cd4')+coord_flip()+facet_wrap(~split,ncol=1)+labs(title='One-month out-of-sample accuracy',x=NULL,y='Log MAE')+plot_theme())})
+output$horizon_plot <- renderPlotly({interactive_plot(ggplot(forecasts$horizon_performance,aes(horizon,MAE_log,color=model))+geom_line()+geom_point()+labs(title='Forecast accuracy by horizon',x='Months ahead',y='Log MAE',color=NULL)+plot_theme())})
+output$launch_validation_table <- renderDT(pretty_table(simulator$launch_validation |> transmute(Month=lifecycle_month, Games=games, `Benchmark MAE`=round(benchmark_MAE,3), `Persistence MAE`=round(persistence_MAE,3), `Improvement (%)`=round(improvement_percent,1))))
+output$matched_validation_table <- renderDT(pretty_table(simulator$matched_launch_validation |> transmute(Month=lifecycle_month, Games=games, `Matched MAE`=round(matched_MAE,3), `Overall MAE`=round(overall_benchmark_MAE,3), `Persistence MAE`=round(persistence_MAE,3))))
+output$model_table <- renderDT(pretty_table(models$model_performance |> transmute(Validation=split, Model=model, `Log MAE`=round(MAE_log,4), `Log RMSE`=round(RMSE_log,4), `MAE improvement (%)`=round(MAE_improvement_percent,2))))
+
+insight <- function(title, text) div(class='note',div(class='insight-title',title),div(class='insight-text',text))
+output$forecast_insight <- renderUI({
+  x <- forecast_result(); s <- x$summary
+  insight('Forecast interpretation', paste0(x$name, ' is projected to retain ',pct(s$final_retention), ' of its baseline activity after ',s$forecast_horizon,' months. ',if(isTRUE(s$half_life_within_horizon)) paste0('The central trajectory first reaches half of baseline in month ',s$predicted_half_life,'.') else 'The central trajectory does not reach half of baseline within this horizon.',' Consider the empirical error ranges before making decisions.'))
+})
+output$launch_insight <- renderUI({
+  s <- launch_result()$summary
+  insight('Comparable-game interpretation',paste0(s$exact_genre_matches,' of ',s$comparable_games,' selected comparables match the requested genre. The historical median implies ',pct(s$final_retention),' retention at the selected horizon. This is conditional on assumed initial activity and reviews; it is not a prediction of launch demand.'))
+})
+output$strategy_insight <- renderUI({
+  d <- strategy_result()$summary
+  a <- d$final_predicted_players[d$scenario=='Custom Update Schedule']; b <- d$final_predicted_players[d$scenario=='No Future Updates']
+  av <- d$average_forecast_players[d$scenario=='Custom Update Schedule']; bv <- d$average_forecast_players[d$scenario=='No Future Updates']
+  insight('Strategy interpretation',paste0('Custom schedule minus no-update scenario: ',num(a-b),' final-month players and ',num(av-bv),' average monthly players. Compare both objectives and the persistence reference. These modeled differences are not causal recommendations.'))
+})
+output$finance_insight <- renderUI({
+  f <- finance_result()
+  project <- if(f$profit >= 0) paste0('The assumed project produces a profit of ',usd(f$profit),'.') else paste0('The assumed project produces a loss of ',usd(abs(f$profit)),'.')
+  ad <- if(f$advertising_budget==0) 'No paid campaign is included.' else if(f$incremental_advertising_contribution < 0) 'Paid acquisition loses money at the entered CPC and conversion rate; test lower CPC or higher conversion before increasing spend.' else 'Paid acquisition has nonnegative incremental contribution under these assumptions; test less favorable conversion and CPC as well.'
+  insight('Commercial interpretation',paste(project,ad,'Results exclude taxes and financing and assume constant acquisition economics.'))
+})
+output$model_insight <- renderUI({
+  d <- models$model_performance
+  best <- d |> filter(split=='Combined Holdout') |> slice_min(MAE_log,n=1,with_ties=FALSE)
+  temporal <- d |> filter(split=='Temporal') |> slice_min(MAE_log,n=1,with_ties=FALSE)
+  insight('What the validation shows',paste0(forecasts$selected_model,' is selected for established-game multi-horizon forecasts. ',temporal$model,' wins the one-month temporal test; ',best$model,' has the lowest log MAE in the combined unseen-game/future-period holdout. Lower MAE is better. The launch validation uses ',simulator$complete_launch_games,' selected historical games; the matched approach has lower retention MAE than the overall benchmark and persistence at 6 and 12 months.'))
+})
+
+
+# Longevity factor research outputs (no changes to existing forecast handlers).
+output$lf_perf_plot <- renderPlotly({
+  d <- lf_perf |> mutate(Model=reorder(model,-log_MAE), Augmented=model=='RF Updates + PCA factors')
+  interactive_plot(ggplot(d,aes(Model,log_MAE,fill=Augmented)) + geom_col(width=.68) + coord_flip() +
+    scale_fill_manual(values=c('TRUE'='#75c9a0','FALSE'='#479cd4'),guide='none') +
+    labs(title='12-month direct forecasts: lower error is better',x=NULL,y='Log MAE') + plot_theme() + theme(legend.position='none'))
+})
+output$lf_importance_plot <- renderPlotly({
+  d <- lf_importance |> mutate(Factor=reorder(label,log_MAE_increase))
+  interactive_plot(ggplot(d,aes(Factor,log_MAE_increase,fill=label)) + geom_col(width=.65) + coord_flip() +
+    scale_fill_manual(values=lf_colors,guide='none') +
+    labs(title='Error increase after shuffling each factor',x=NULL,y='Increase in log MAE') + plot_theme() + theme(legend.position='none'))
+})
+output$lf_perf_table <- renderDT(pretty_table(lf_perf |> transmute(Model=model,Observations=observations,Games=games,
+   `Log MAE`=round(log_MAE,5),`Log RMSE`=round(log_RMSE,5),`Retention MAE (pp)`=round(retention_MAE_pp,2),
+   `Mean game log MAE`=round(macro_log_MAE,5),`Improvement vs direct RF (%)`=round(improvement_vs_direct_RF_pct,2))))
+output$lf_common_table <- renderDT(pretty_table(lf_common |> transmute(Model=model,Observations=observations,Games=games,
+    `Log MAE`=round(log_MAE,5),`Log RMSE`=round(log_RMSE,5),`Retention MAE (pp)`=round(retention_MAE_pp,2))))
+output$lf_cluster_table <- renderDT(pretty_table(lf_clusters |> transmute(Clusters=clusters,`Mean silhouette`=round(mean_silhouette,3),
+    `Smallest cluster`=smallest_cluster,Selected=ifelse(clusters==3,'Yes','No'))))
+output$lf_importance_table <- renderDT(pretty_table(lf_importance |> transmute(Factor=label,`Log MAE increase`=round(log_MAE_increase,5),
+    `Permutation SD`=round(permutation_sd,5),`Spearman correlation with future retention`=round(test_spearman_retention,3))))
+output$lf_heatmap <- renderPlotly({
+  vars <- lf_loadings$feature
+  stopifnot(all(vars %in% lf_cor$feature),all(vars %in% names(lf_cor)))
+  m <- as.matrix(lf_cor[match(vars,lf_cor$feature),vars])
+  lab <- lf_pretty(vars)
+  plotly::plot_ly(x=lab,y=lab,z=m,type='heatmap',zmin=-1,zmax=1,
+    colorscale=list(c(0,'#c65b54'),c(.5,'#172536'),c(1,'#55c7e8')),
+    colorbar=list(title='Spearman'),hovertemplate='%{y} / %{x}<br>Correlation: %{z:.2f}<extra></extra>') |>
+    plotly::layout(title=list(text='Spearman correlations (training only)',font=list(size=15)),
+      paper_bgcolor='#172536',plot_bgcolor='#172536',font=list(color='#d8e5f0',size=10),
+      margin=list(l=155,b=150,t=55,r=30),xaxis=list(tickangle=-50),yaxis=list(autorange='reversed')) |>
+    plotly::config(displaylogo=FALSE)
+})
+output$lf_loading_plot <- renderPlotly({
+  d <- lf_loadings |> mutate(Factor=unname(lf_labels[factor]),Feature=lf_pretty(feature),Feature=reorder(Feature,loading))
+  interactive_plot(ggplot(d,aes(Feature,loading,fill=Factor)) + geom_col(width=.7) + coord_flip() +
+    scale_fill_manual(values=lf_colors) + geom_hline(yintercept=0,color='#a6bed3') +
+    labs(title='Signed PC1 loadings by factor',x=NULL,y='Loading',fill=NULL) + plot_theme())
+})
+output$lf_dendrogram <- renderImage({
+  f <- file.path(lf_root,'longevity_variable_clusters.png')
+  validate(need(file.exists(f),'Run cluster_longevity_factors.R to generate the dendrogram.'))
+  list(src=normalizePath(f),contentType='image/png',alt='Hierarchical clustering dendrogram of the 12 longevity statistics',
+       style='width:100%;height:100%;object-fit:contain;')
+},deleteFile=FALSE)
+lf_selected_game <- reactive({
+  req(input$lf_game)
+  d <- lf_scores |> filter(appid==input$lf_game)
+  validate(need(nrow(d)==1,'No complete window for this game.'))
+  d
+})
+output$lf_game_metrics <- renderUI({
+  d <- lf_selected_game()
+  metrics(`Window start`=as.character(d$window_start),`Window end`=as.character(d$forecast_origin),
+    `Player persistence`=sprintf('%.2f',d$factor_1),`Growth momentum`=sprintf('%.2f',d$factor_2),
+    `Volatility and revival`=sprintf('%.2f',d$factor_3))
+})
+output$lf_game_stats <- renderDT({
+  d <- lf_selected_game()
+  features <- c('initial_retention','mean_persistence','half_life_months','late_life_slope','positive_growth_pct',
+    'mean_monthly_growth','growth_volatility','maximum_monthly_decline','direction_reversal_rate','longest_stable_period',
+    'revival_frequency','mean_revival_magnitude','maximum_drawup','revival_durability','longest_growth_streak')
+  v <- unlist(d[1,features],use.names=FALSE)
+  pretty_table(tibble(Statistic=lf_pretty(features),Value=ifelse(is.finite(v),format(round(v,4),trim=TRUE,scientific=FALSE),'Not observed / undefined')))
+})
+output$lf_game_backtest <- renderPlotly({
+  req(input$lf_test_game)
+  d <- lf_predictions |> filter(appid==input$lf_test_game,model %in% c('RF Updates + PCA factors','RF Updates (direct 12m)','Persistence'))
+  validate(need(nrow(d)>0,'No held-out forecasts for this game.'))
+  a <- d |> distinct(target_month,actual_retention) |> transmute(target_month,Series='Actual',Retention=actual_retention)
+  p <- d |> transmute(target_month,Series=model,Retention=predicted_retention)
+  line <- bind_rows(a,p) |> arrange(Series,target_month)
+  interactive_plot(ggplot(line,aes(target_month,Retention,color=Series,group=Series)) + geom_line(linewidth=.8) + geom_point(size=2) +
+    scale_color_manual(values=c('Actual'='#55c7e8','RF Updates + PCA factors'='#75c9a0','RF Updates (direct 12m)'='#f4a261','Persistence'='#a6bed3')) +
+    scale_y_continuous(labels=scales::percent) + scale_x_date(date_labels='%b %Y') +
+    labs(title=paste(d$steam_name[1],'— held-out 12-month retention outcomes'),x='Target month (separate origins)',y='Retention relative to each origin',color=NULL) + plot_theme())
+})
+for (spec in list(c('lf_download_scores','game_factor_scores.csv'),c('lf_download_stats','game_summary_statistics.csv'),c('lf_download_predictions','factor_test_predictions.csv'))) {
+  local({
+    id <- spec[1]; filename <- spec[2]; path <- file.path(lf_root,filename)
+    output[[id]] <- downloadHandler(filename=function() filename,content=function(file) {
+      if(!file.copy(path,file,overwrite=TRUE)) stop('Could not copy longevity CSV')
+    },contentType='text/csv')
+  })
+}
+
+```
